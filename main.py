@@ -1,0 +1,137 @@
+import logging
+from contextlib import asynccontextmanager
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query
+
+from config import AppConfig, get_config
+from database import Database
+from models import (
+    SubmitTaskRequest,
+    ManualRedeliveryRequest,
+    TaskResponse,
+    TaskListResponse,
+    AttemptLogResponse,
+    ErrorResponse,
+)
+from service import NotificationService
+from worker import NotificationWorker
+
+logger = logging.getLogger("main")
+
+_db: Optional[Database] = None
+_service: Optional[NotificationService] = None
+_worker: Optional[NotificationWorker] = None
+
+
+def _get_db() -> Database:
+    assert _db is not None
+    return _db
+
+
+def _get_service() -> NotificationService:
+    assert _service is not None
+    return _service
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _db, _service, _worker
+    config = get_config()
+    _db = Database(config)
+    _service = NotificationService(_db, config)
+    _worker = NotificationWorker(_db, _service)
+    await _worker.start()
+    logger.info("Application started with db=%s", config.db_path)
+    yield
+    if _worker:
+        await _worker.stop()
+    logger.info("Application shutdown")
+
+
+app = FastAPI(
+    title="Notification Queue Simulator",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@app.post(
+    "/tasks",
+    response_model=TaskResponse,
+    responses={409: {"model": ErrorResponse}},
+)
+def submit_task(req: SubmitTaskRequest):
+    svc = _get_service()
+    task, created = svc.submit_task(
+        idempotency_key=req.idempotency_key,
+        recipient=req.recipient,
+        channel=req.channel,
+        payload=req.payload,
+    )
+    if not created:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Active task already exists for idempotency_key '{req.idempotency_key}': {task.id}",
+        )
+    return task
+
+
+@app.get("/tasks/{task_id}", response_model=TaskResponse)
+def get_task(task_id: str):
+    svc = _get_service()
+    task = svc.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+@app.get("/tasks", response_model=TaskListResponse)
+def list_tasks(
+    state: Optional[str] = Query(None, description="Filter by state"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    svc = _get_service()
+    tasks, total = svc.list_tasks(state=state, limit=limit, offset=offset)
+    return TaskListResponse(tasks=tasks, total=total)
+
+
+@app.post(
+    "/tasks/{task_id}/redelivery",
+    response_model=TaskResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def manual_redelivery(task_id: str, req: ManualRedeliveryRequest):
+    svc = _get_service()
+    try:
+        return svc.manual_redelivery(task_id, req.review_note)
+    except ValueError as e:
+        if "not found" in str(e):
+            raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/tasks/{task_id}/attempts", response_model=list[AttemptLogResponse])
+def get_attempt_logs(task_id: str):
+    task = _get_service().get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return _get_service().get_attempt_logs(task_id)
+
+
+@app.get("/config")
+def get_current_config():
+    config = get_config()
+    return {
+        "max_retries": config.max_retries,
+        "base_retry_interval_sec": config.base_retry_interval_sec,
+        "retry_backoff_factor": config.retry_backoff_factor,
+        "worker_poll_interval_sec": config.worker_poll_interval_sec,
+        "sim_success_rate": config.sim_success_rate,
+        "sim_temp_fail_rate": config.sim_temp_fail_rate,
+        "sim_perm_fail_rate": config.sim_perm_fail_rate,
+    }
