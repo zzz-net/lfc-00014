@@ -13,6 +13,13 @@ from models import (
     TaskListResponse,
     AttemptLogResponse,
     ErrorResponse,
+    BatchReissuePreviewResponse,
+    BatchReissueSubmitRequest,
+    BatchReissueOrderResponse,
+    BatchReissueListResponse,
+    BatchReissueExportData,
+    BatchReissueImportRequest,
+    BatchReissueLogResponse,
 )
 from service import NotificationService
 from worker import NotificationWorker
@@ -152,4 +159,127 @@ def get_current_config():
         "sim_success_rate": config.sim_success_rate,
         "sim_temp_fail_rate": config.sim_temp_fail_rate,
         "sim_perm_fail_rate": config.sim_perm_fail_rate,
+        "batch_reissue_limit": config.batch_reissue_limit,
     }
+
+
+@app.post(
+    "/batch-reissue/preview",
+    response_model=BatchReissuePreviewResponse,
+    responses={400: {"model": ErrorResponse}},
+)
+def preview_batch_reissue(req: BatchReissueSubmitRequest):
+    svc = _get_service()
+    try:
+        return svc.preview_batch_reissue(
+            state=req.state,
+            channel=req.channel,
+            created_from=req.created_from,
+            created_to=req.created_to,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post(
+    "/batch-reissue/submit",
+    response_model=BatchReissueOrderResponse,
+    responses={400: {"model": ErrorResponse}},
+)
+def submit_batch_reissue(req: BatchReissueSubmitRequest):
+    svc = _get_service()
+    try:
+        return svc.submit_batch_reissue(
+            state=req.state,
+            channel=req.channel,
+            created_from=req.created_from,
+            created_to=req.created_to,
+            operator=req.operator,
+            operator_note=req.operator_note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post(
+    "/batch-reissue/{order_id}/process",
+    response_model=BatchReissueOrderResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def process_batch_reissue(order_id: str):
+    svc = _get_service()
+    try:
+        return svc.process_batch_reissue(order_id)
+    except ValueError as e:
+        if "not found" in str(e):
+            raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get(
+    "/batch-reissue/{order_id}",
+    response_model=BatchReissueOrderResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_batch_order(order_id: str):
+    svc = _get_service()
+    try:
+        return svc.get_batch_order(order_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/batch-reissue", response_model=BatchReissueListResponse)
+def list_batch_orders(
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    svc = _get_service()
+    orders, total = svc.list_batch_orders(limit=limit, offset=offset)
+    return BatchReissueListResponse(orders=orders, total=total)
+
+
+@app.get(
+    "/batch-reissue/{order_id}/export",
+    response_model=BatchReissueExportData,
+    responses={404: {"model": ErrorResponse}},
+)
+def export_batch_reissue(order_id: str):
+    svc = _get_service()
+    try:
+        return svc.export_batch_reissue(order_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post(
+    "/batch-reissue/import",
+    response_model=BatchReissueOrderResponse,
+    responses={400: {"model": ErrorResponse}},
+)
+def import_batch_reissue(req: BatchReissueImportRequest):
+    svc = _get_service()
+    try:
+        return svc.import_batch_reissue(
+            import_data=req.import_data,
+            operator=req.operator,
+            operator_note=req.operator_note,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get(
+    "/batch-reissue/{order_id}/logs",
+    response_model=list[BatchReissueLogResponse],
+    responses={404: {"model": ErrorResponse}},
+)
+def get_batch_logs(order_id: str):
+    svc = _get_service()
+    try:
+        return svc.get_batch_logs(order_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))

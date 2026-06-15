@@ -18,6 +18,29 @@ class SimResult(str, Enum):
     PERM_FAIL = "perm_fail"
 
 
+class BatchOrderStatus(str, Enum):
+    PREVIEW = "preview"
+    SUBMITTED = "submitted"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    IMPORTED = "imported"
+
+
+class BatchItemStatus(str, Enum):
+    ELIGIBLE = "eligible"
+    EXCLUDED = "excluded"
+    PENDING = "pending"
+    SUCCESS = "success"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class ExclusionReason(str, Enum):
+    ALREADY_DELIVERED = "already_delivered"
+    CURRENTLY_RETRYING = "currently_retrying"
+    IDEMPOTENCY_KEY_CONFLICT = "idempotency_key_conflict"
+
+
 class SubmitTaskRequest(BaseModel):
     idempotency_key: str = Field(..., min_length=1)
     recipient: str = Field(..., min_length=1)
@@ -27,6 +50,103 @@ class SubmitTaskRequest(BaseModel):
 
 class ManualRedeliveryRequest(BaseModel):
     review_note: str = Field(..., min_length=1)
+
+
+class BatchReissueFilterRequest(BaseModel):
+    state: Optional[str] = None
+    channel: Optional[str] = None
+    created_from: Optional[str] = None
+    created_to: Optional[str] = None
+
+
+class BatchReissueSubmitRequest(BaseModel):
+    state: Optional[str] = None
+    channel: Optional[str] = None
+    created_from: Optional[str] = None
+    created_to: Optional[str] = None
+    operator: str = Field(..., min_length=1)
+    operator_note: str = Field(..., min_length=1)
+
+
+class BatchReissueImportRequest(BaseModel):
+    import_data: str = Field(..., min_length=1)
+    operator: str = Field(..., min_length=1)
+    operator_note: str = Field(..., min_length=1)
+
+
+class BatchPreviewItem(BaseModel):
+    task_id: str
+    idempotency_key: str
+    recipient: str
+    channel: str
+    state: str
+    created_at: str
+    eligible: bool
+    exclusion_reason: Optional[ExclusionReason] = None
+
+
+class BatchReissuePreviewResponse(BaseModel):
+    eligible_count: int
+    excluded_count: int
+    items: list[BatchPreviewItem]
+
+
+class BatchOrderItemResponse(BaseModel):
+    task_id: str
+    idempotency_key: str
+    recipient: str
+    channel: str
+    original_state: str
+    status: BatchItemStatus
+    exclusion_reason: Optional[ExclusionReason] = None
+    processing_result: Optional[str] = None
+
+
+class BatchReissueOrderResponse(BaseModel):
+    id: str
+    operator: str
+    operator_note: str
+    status: BatchOrderStatus
+    total_count: int
+    eligible_count: int
+    excluded_count: int
+    created_at: str
+    updated_at: str
+    items: list[BatchOrderItemResponse]
+
+
+class BatchReissueOrderSummary(BaseModel):
+    id: str
+    operator: str
+    operator_note: str
+    status: BatchOrderStatus
+    total_count: int
+    eligible_count: int
+    excluded_count: int
+    created_at: str
+    updated_at: str
+
+
+class BatchReissueListResponse(BaseModel):
+    orders: list[BatchReissueOrderSummary]
+    total: int
+
+
+class BatchReissueExportData(BaseModel):
+    version: str = "1.0"
+    exported_at: str
+    order: BatchReissueOrderResponse
+
+
+class BatchReissueLogResponse(BaseModel):
+    id: int
+    order_id: str
+    task_id: Optional[str] = None
+    action: str
+    result: Optional[str] = None
+    operator: str
+    operator_note: Optional[str] = None
+    created_at: str
 
 
 class AttemptLogResponse(BaseModel):

@@ -37,6 +37,52 @@ CREATE TABLE IF NOT EXISTS attempt_logs (
 );
 """
 
+_SCHEMA_BATCH_ORDERS = """
+CREATE TABLE IF NOT EXISTS batch_reissue_orders (
+    id TEXT PRIMARY KEY,
+    operator TEXT NOT NULL,
+    operator_note TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'submitted',
+    total_count INTEGER NOT NULL DEFAULT 0,
+    eligible_count INTEGER NOT NULL DEFAULT 0,
+    excluded_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+_SCHEMA_BATCH_ITEMS = """
+CREATE TABLE IF NOT EXISTS batch_reissue_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    original_state TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'eligible',
+    exclusion_reason TEXT,
+    processing_result TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (order_id) REFERENCES batch_reissue_orders(id),
+    FOREIGN KEY (task_id) REFERENCES tasks(id)
+);
+"""
+
+_SCHEMA_BATCH_LOGS = """
+CREATE TABLE IF NOT EXISTS batch_reissue_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    task_id TEXT,
+    action TEXT NOT NULL,
+    result TEXT,
+    operator TEXT NOT NULL,
+    operator_note TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (order_id) REFERENCES batch_reissue_orders(id)
+);
+"""
+
 _SENTINEL = object()
 
 _IDEMPOTENCY_ACTIVE_STATES = (TaskState.PENDING, TaskState.RETRYING, TaskState.MANUAL_REDELIVERY)
@@ -66,6 +112,9 @@ class Database:
         conn = self._get_conn()
         conn.executescript(_SCHEMA_TASKS)
         conn.executescript(_SCHEMA_ATTEMPTS)
+        conn.executescript(_SCHEMA_BATCH_ORDERS)
+        conn.executescript(_SCHEMA_BATCH_ITEMS)
+        conn.executescript(_SCHEMA_BATCH_LOGS)
         conn.commit()
 
     def create_task(
@@ -210,3 +259,168 @@ class Database:
                 )
             conn.commit()
             return cursor.rowcount == 1
+
+    def filter_candidates(
+        self,
+        state: Optional[str] = None,
+        channel: Optional[str] = None,
+        created_from: Optional[str] = None,
+        created_to: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        conn = self._get_conn()
+        conditions = []
+        params = []
+        if state:
+            conditions.append("state = ?")
+            params.append(state)
+        if channel:
+            conditions.append("channel = ?")
+            params.append(channel)
+        if created_from:
+            conditions.append("created_at >= ?")
+            params.append(created_from)
+        if created_to:
+            conditions.append("created_at <= ?")
+            params.append(created_to)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        params.append(limit)
+        rows = conn.execute(
+            f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def find_active_task_by_idempotency_key(self, idempotency_key: str) -> Optional[dict]:
+        conn = self._get_conn()
+        row = conn.execute(
+            f"SELECT * FROM tasks WHERE idempotency_key = ? AND state IN ('{_IDEMPOTENCY_ACTIVE_STATES_SQL}')",
+            (idempotency_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def create_batch_order(
+        self,
+        operator: str,
+        operator_note: str,
+        status: str,
+        total_count: int,
+        eligible_count: int,
+        excluded_count: int,
+    ) -> dict:
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            order_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO batch_reissue_orders (id, operator, operator_note, status, total_count, eligible_count, excluded_count, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (order_id, operator, operator_note, status, total_count, eligible_count, excluded_count, now, now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM batch_reissue_orders WHERE id = ?", (order_id,)).fetchone()
+            return dict(row)
+
+    def get_batch_order(self, order_id: str) -> Optional[dict]:
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM batch_reissue_orders WHERE id = ?", (order_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_batch_orders(self, limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
+        conn = self._get_conn()
+        total = conn.execute("SELECT COUNT(*) FROM batch_reissue_orders").fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM batch_reissue_orders ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        return [dict(r) for r in rows], total
+
+    def update_batch_order_status(self, order_id: str, status: str):
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                "UPDATE batch_reissue_orders SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, order_id),
+            )
+            conn.commit()
+
+    def insert_batch_item(
+        self,
+        order_id: str,
+        task_id: str,
+        idempotency_key: str,
+        recipient: str,
+        channel: str,
+        original_state: str,
+        status: str,
+        exclusion_reason: Optional[str] = None,
+    ) -> dict:
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            cursor = conn.execute(
+                "INSERT INTO batch_reissue_items (order_id, task_id, idempotency_key, recipient, channel, original_state, status, exclusion_reason, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (order_id, task_id, idempotency_key, recipient, channel, original_state, status, exclusion_reason, now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM batch_reissue_items WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return dict(row)
+
+    def get_batch_items(self, order_id: str) -> list[dict]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM batch_reissue_items WHERE order_id = ? ORDER BY id ASC",
+            (order_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_batch_item_status(
+        self,
+        item_id: int,
+        status: str,
+        processing_result: Optional[str] = None,
+    ):
+        with self._lock:
+            conn = self._get_conn()
+            if processing_result is not None:
+                conn.execute(
+                    "UPDATE batch_reissue_items SET status = ?, processing_result = ? WHERE id = ?",
+                    (status, processing_result, item_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE batch_reissue_items SET status = ? WHERE id = ?",
+                    (status, item_id),
+                )
+            conn.commit()
+
+    def insert_batch_log(
+        self,
+        order_id: str,
+        task_id: Optional[str],
+        action: str,
+        result: Optional[str],
+        operator: str,
+        operator_note: Optional[str],
+    ) -> dict:
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            cursor = conn.execute(
+                "INSERT INTO batch_reissue_logs (order_id, task_id, action, result, operator, operator_note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (order_id, task_id, action, result, operator, operator_note, now),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM batch_reissue_logs WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return dict(row)
+
+    def get_batch_logs(self, order_id: str) -> list[dict]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM batch_reissue_logs WHERE order_id = ? ORDER BY id ASC",
+            (order_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
