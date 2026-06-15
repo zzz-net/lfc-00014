@@ -12,7 +12,7 @@ os.environ["NQ_RETRY_BACKOFF_FACTOR"] = "1.5"
 os.environ["NQ_WORKER_POLL_INTERVAL_SEC"] = "0.5"
 os.environ["NQ_MAX_RETRIES"] = "3"
 
-BASE = "http://localhost:8000"
+BASE = "http://localhost:8001"
 
 
 def api(method, path, data=None):

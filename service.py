@@ -85,6 +85,14 @@ class NotificationService:
         else:
             return SimResult.PERM_FAIL, "Permanent failure: simulated invalid recipient"
 
+    def trigger_task(self, task_id: str) -> TaskResponse:
+        task = self._db.get_task(task_id)
+        if not task:
+            raise ValueError("Task not found")
+        if task["state"] != TaskState.MANUAL_REDELIVERY:
+            raise ValueError("Only manual_redelivery tasks can be triggered")
+        return self.process_task(task_id)
+
     def process_task(self, task_id: str) -> TaskResponse:
         task = self._db.get_task(task_id)
         if not task:

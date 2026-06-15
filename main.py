@@ -123,6 +123,24 @@ def get_attempt_logs(task_id: str):
     return _get_service().get_attempt_logs(task_id)
 
 
+@app.post(
+    "/tasks/{task_id}/trigger",
+    response_model=TaskResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
+)
+def trigger_task(task_id: str):
+    svc = _get_service()
+    try:
+        return svc.trigger_task(task_id)
+    except ValueError as e:
+        if "not found" in str(e):
+            raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/config")
 def get_current_config():
     config = get_config()

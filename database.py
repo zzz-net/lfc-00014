@@ -1,7 +1,7 @@
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from config import AppConfig
@@ -37,8 +37,13 @@ CREATE TABLE IF NOT EXISTS attempt_logs (
 );
 """
 
-_ACTIVE_STATES = (TaskState.PENDING, TaskState.RETRYING, TaskState.MANUAL_REDELIVERY)
-_ACTIVE_STATES_SQL = "','".join(s.value for s in _ACTIVE_STATES)
+_SENTINEL = object()
+
+_IDEMPOTENCY_ACTIVE_STATES = (TaskState.PENDING, TaskState.RETRYING, TaskState.MANUAL_REDELIVERY)
+_IDEMPOTENCY_ACTIVE_STATES_SQL = "','".join(s.value for s in _IDEMPOTENCY_ACTIVE_STATES)
+
+_WORKER_ACTIVE_STATES = (TaskState.PENDING, TaskState.RETRYING)
+_WORKER_ACTIVE_STATES_SQL = "','".join(s.value for s in _WORKER_ACTIVE_STATES)
 
 
 class Database:
@@ -75,7 +80,7 @@ class Database:
             conn = self._get_conn()
             now = datetime.now(timezone.utc).isoformat()
             row = conn.execute(
-                f"SELECT * FROM tasks WHERE idempotency_key = ? AND state IN ('{_ACTIVE_STATES_SQL}')",
+                f"SELECT * FROM tasks WHERE idempotency_key = ? AND state IN ('{_IDEMPOTENCY_ACTIVE_STATES_SQL}')",
                 (idempotency_key,),
             ).fetchone()
             if row:
@@ -93,7 +98,7 @@ class Database:
     def get_task_by_idempotency_key(self, idempotency_key: str) -> Optional[dict]:
         conn = self._get_conn()
         row = conn.execute(
-            f"SELECT * FROM tasks WHERE idempotency_key = ? AND state IN ('{_ACTIVE_STATES_SQL}')",
+            f"SELECT * FROM tasks WHERE idempotency_key = ? AND state IN ('{_IDEMPOTENCY_ACTIVE_STATES_SQL}')",
             (idempotency_key,),
         ).fetchone()
         return dict(row) if row else None
@@ -131,8 +136,8 @@ class Database:
         task_id: str,
         new_state: str,
         attempt_count: Optional[int] = None,
-        next_retry_at: Optional[str] = None,
-        review_note: Optional[str] = None,
+        next_retry_at: Optional[str] = _SENTINEL,
+        review_note: Optional[str] = _SENTINEL,
     ):
         with self._lock:
             conn = self._get_conn()
@@ -142,10 +147,10 @@ class Database:
             if attempt_count is not None:
                 parts.append("attempt_count = ?")
                 params.append(attempt_count)
-            if next_retry_at is not None:
+            if next_retry_at is not _SENTINEL:
                 parts.append("next_retry_at = ?")
                 params.append(next_retry_at)
-            if review_note is not None:
+            if review_note is not _SENTINEL:
                 parts.append("review_note = ?")
                 params.append(review_note)
             params.append(task_id)
@@ -183,7 +188,25 @@ class Database:
     def fetch_due_tasks(self, now_iso: str, limit: int = 100) -> list[dict]:
         conn = self._get_conn()
         rows = conn.execute(
-            f"SELECT * FROM tasks WHERE state IN ('{_ACTIVE_STATES_SQL}') AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ?",
+            f"SELECT * FROM tasks WHERE state IN ('{_WORKER_ACTIVE_STATES_SQL}') AND (next_retry_at IS NULL OR next_retry_at <= ?) ORDER BY next_retry_at ASC LIMIT ?",
             (now_iso, limit),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def claim_task(self, task_id: str, expected_next_retry_at: Optional[str]) -> bool:
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            far_future = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat()
+            if expected_next_retry_at is None:
+                cursor = conn.execute(
+                    f"UPDATE tasks SET next_retry_at = ?, updated_at = ? WHERE id = ? AND state IN ('{_WORKER_ACTIVE_STATES_SQL}') AND next_retry_at IS NULL",
+                    (far_future, now, task_id),
+                )
+            else:
+                cursor = conn.execute(
+                    f"UPDATE tasks SET next_retry_at = ?, updated_at = ? WHERE id = ? AND state IN ('{_WORKER_ACTIVE_STATES_SQL}') AND next_retry_at = ?",
+                    (far_future, now, task_id, expected_next_retry_at),
+                )
+            conn.commit()
+            return cursor.rowcount == 1

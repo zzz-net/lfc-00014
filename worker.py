@@ -41,6 +41,10 @@ class NotificationWorker:
                 due_tasks = self._db.fetch_due_tasks(now, limit=100)
                 for task in due_tasks:
                     try:
+                        claimed = self._db.claim_task(task["id"], task.get("next_retry_at"))
+                        if not claimed:
+                            logger.debug("Task %s already claimed by another worker, skipping", task["id"])
+                            continue
                         result = self._service.process_task(task["id"])
                         logger.info(
                             "Processed task %s: state=%s attempt=%d",
