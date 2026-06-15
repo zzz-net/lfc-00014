@@ -12,6 +12,7 @@ class AppConfig(BaseSettings):
     sim_temp_fail_rate: float = 0.35
     sim_perm_fail_rate: float = 0.15
     batch_reissue_limit: int = 100
+    batch_preview_snapshot_ttl_sec: int = 1800
 
     model_config = {"env_prefix": "NQ_"}
 

@@ -1,7 +1,7 @@
 from enum import Enum
 from datetime import datetime
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Optional, Any
 
 
 class TaskState(str, Enum):
@@ -16,6 +16,13 @@ class SimResult(str, Enum):
     SUCCESS = "success"
     TEMP_FAIL = "temp_fail"
     PERM_FAIL = "perm_fail"
+
+
+class SnapshotStatus(str, Enum):
+    ACTIVE = "active"
+    EXPIRED = "expired"
+    CONSUMED = "consumed"
+    IMPORTED = "imported"
 
 
 class BatchOrderStatus(str, Enum):
@@ -33,12 +40,17 @@ class BatchItemStatus(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     SKIPPED = "skipped"
+    DRIFTED = "drifted"
 
 
 class ExclusionReason(str, Enum):
     ALREADY_DELIVERED = "already_delivered"
     CURRENTLY_RETRYING = "currently_retrying"
     IDEMPOTENCY_KEY_CONFLICT = "idempotency_key_conflict"
+    SNAPSHOT_EXPIRED = "snapshot_expired"
+    STATE_DRIFTED = "state_drifted"
+    NO_LONGER_MATCHES_FILTER = "no_longer_matches_filter"
+    TASK_NOT_FOUND = "task_not_found"
 
 
 class SubmitTaskRequest(BaseModel):
@@ -64,6 +76,7 @@ class BatchReissueSubmitRequest(BaseModel):
     channel: Optional[str] = None
     created_from: Optional[str] = None
     created_to: Optional[str] = None
+    snapshot_id: Optional[str] = None
     operator: str = Field(..., min_length=1)
     operator_note: str = Field(..., min_length=1)
 
@@ -85,7 +98,17 @@ class BatchPreviewItem(BaseModel):
     exclusion_reason: Optional[ExclusionReason] = None
 
 
+class DriftedTaskItem(BaseModel):
+    task_id: str
+    idempotency_key: str
+    original_state: str
+    current_state: Optional[str] = None
+    drift_reason: ExclusionReason
+
+
 class BatchReissuePreviewResponse(BaseModel):
+    snapshot_id: Optional[str] = None
+    snapshot_expires_at: Optional[str] = None
     eligible_count: int
     excluded_count: int
     items: list[BatchPreviewItem]
@@ -113,6 +136,24 @@ class BatchReissueOrderResponse(BaseModel):
     created_at: str
     updated_at: str
     items: list[BatchOrderItemResponse]
+    snapshot_id: Optional[str] = None
+
+
+class BatchReissueSubmitResponse(BaseModel):
+    id: str
+    operator: str
+    operator_note: str
+    status: BatchOrderStatus
+    total_count: int
+    eligible_count: int
+    excluded_count: int
+    drifted_count: int = 0
+    expired_snapshot: bool = False
+    invalid_tasks: list[DriftedTaskItem] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+    items: list[BatchOrderItemResponse]
+    snapshot_id: Optional[str] = None
 
 
 class BatchReissueOrderSummary(BaseModel):
@@ -132,10 +173,20 @@ class BatchReissueListResponse(BaseModel):
     total: int
 
 
+class PreviewSnapshotData(BaseModel):
+    candidate_task_ids: list[str]
+    filter_conditions: dict
+    eligible_count: int
+    excluded_count: int
+    preview_items: list[dict]
+
+
 class BatchReissueExportData(BaseModel):
-    version: str = "1.0"
+    version: str = "1.1"
     exported_at: str
     order: BatchReissueOrderResponse
+    snapshot_id: Optional[str] = None
+    snapshot: Optional[PreviewSnapshotData] = None
 
 
 class BatchReissueLogResponse(BaseModel):

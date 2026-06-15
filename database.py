@@ -83,6 +83,22 @@ CREATE TABLE IF NOT EXISTS batch_reissue_logs (
 );
 """
 
+_SCHEMA_BATCH_SNAPSHOTS = """
+CREATE TABLE IF NOT EXISTS batch_reissue_snapshots (
+    id TEXT PRIMARY KEY,
+    candidate_task_ids TEXT NOT NULL,
+    filter_conditions TEXT NOT NULL,
+    eligible_count INTEGER NOT NULL DEFAULT 0,
+    excluded_count INTEGER NOT NULL DEFAULT 0,
+    preview_items TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    consumed_by_order_id TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
 _SENTINEL = object()
 
 _IDEMPOTENCY_ACTIVE_STATES = (TaskState.PENDING, TaskState.RETRYING, TaskState.MANUAL_REDELIVERY)
@@ -115,6 +131,7 @@ class Database:
         conn.executescript(_SCHEMA_BATCH_ORDERS)
         conn.executescript(_SCHEMA_BATCH_ITEMS)
         conn.executescript(_SCHEMA_BATCH_LOGS)
+        conn.executescript(_SCHEMA_BATCH_SNAPSHOTS)
         conn.commit()
 
     def create_task(
@@ -424,3 +441,114 @@ class Database:
             (order_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def create_preview_snapshot(
+        self,
+        candidate_task_ids: list[str],
+        filter_conditions: dict,
+        eligible_count: int,
+        excluded_count: int,
+        preview_items: list[dict],
+        ttl_seconds: int,
+    ) -> dict:
+        import json as _json
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc)
+            snapshot_id = str(uuid.uuid4())
+            expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
+            now_iso = now.isoformat()
+            conn.execute(
+                "INSERT INTO batch_reissue_snapshots "
+                "(id, candidate_task_ids, filter_conditions, eligible_count, excluded_count, "
+                "preview_items, status, consumed_by_order_id, created_at, expires_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)",
+                (
+                    snapshot_id,
+                    _json.dumps(candidate_task_ids, ensure_ascii=False),
+                    _json.dumps(filter_conditions, ensure_ascii=False),
+                    eligible_count,
+                    excluded_count,
+                    _json.dumps(preview_items, ensure_ascii=False),
+                    now_iso,
+                    expires_at,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM batch_reissue_snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+            return dict(row)
+
+    def get_preview_snapshot(self, snapshot_id: str) -> Optional[dict]:
+        import json as _json
+        conn = self._get_conn()
+        row = conn.execute("SELECT * FROM batch_reissue_snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["candidate_task_ids"] = _json.loads(d["candidate_task_ids"])
+        d["filter_conditions"] = _json.loads(d["filter_conditions"])
+        d["preview_items"] = _json.loads(d["preview_items"]) if d.get("preview_items") else []
+        return d
+
+    def update_snapshot_status(
+        self,
+        snapshot_id: str,
+        status: str,
+        consumed_by_order_id: Optional[str] = None,
+    ):
+        with self._lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            if consumed_by_order_id is not None:
+                conn.execute(
+                    "UPDATE batch_reissue_snapshots SET status = ?, consumed_by_order_id = ?, updated_at = ? WHERE id = ?",
+                    (status, consumed_by_order_id, now, snapshot_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE batch_reissue_snapshots SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, snapshot_id),
+                )
+            conn.commit()
+
+    def mark_snapshot_expired_if_needed(self, snapshot_id: str) -> bool:
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = conn.execute(
+            "UPDATE batch_reissue_snapshots SET status = 'expired', updated_at = ? "
+            "WHERE id = ? AND status = 'active' AND expires_at <= ?",
+            (now, snapshot_id, now),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def list_active_snapshots(self) -> list[dict]:
+        import json as _json
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM batch_reissue_snapshots WHERE status = 'active' ORDER BY created_at DESC"
+        ).fetchall()
+        result = []
+        for row in rows:
+            d = dict(row)
+            d["candidate_task_ids"] = _json.loads(d["candidate_task_ids"])
+            d["filter_conditions"] = _json.loads(d["filter_conditions"])
+            d["preview_items"] = _json.loads(d["preview_items"]) if d.get("preview_items") else []
+            result.append(d)
+        return result
+
+    def get_snapshot_by_order_id(self, order_id: str) -> Optional[dict]:
+        import json as _json
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT * FROM batch_reissue_snapshots WHERE consumed_by_order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["candidate_task_ids"] = _json.loads(d["candidate_task_ids"])
+        d["filter_conditions"] = _json.loads(d["filter_conditions"])
+        d["preview_items"] = _json.loads(d["preview_items"]) if d.get("preview_items") else []
+        return d

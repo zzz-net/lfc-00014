@@ -14,12 +14,16 @@ from models import (
     BatchReissuePreviewResponse,
     BatchOrderItemResponse,
     BatchReissueOrderResponse,
+    BatchReissueSubmitResponse,
     BatchReissueOrderSummary,
     BatchReissueExportData,
     BatchReissueLogResponse,
     BatchOrderStatus,
     BatchItemStatus,
     ExclusionReason,
+    DriftedTaskItem,
+    PreviewSnapshotData,
+    SnapshotStatus,
 )
 
 
@@ -224,7 +228,28 @@ class NotificationService:
             )
         eligible_count = sum(1 for i in items if i.eligible)
         excluded_count = len(items) - eligible_count
+
+        candidate_ids = [t["id"] for t in candidates]
+        filter_conditions = {
+            "state": state,
+            "channel": channel,
+            "created_from": created_from,
+            "created_to": created_to,
+        }
+        preview_items_dicts = [i.model_dump(mode="json") for i in items]
+
+        snapshot = self._db.create_preview_snapshot(
+            candidate_task_ids=candidate_ids,
+            filter_conditions=filter_conditions,
+            eligible_count=eligible_count,
+            excluded_count=excluded_count,
+            preview_items=preview_items_dicts,
+            ttl_seconds=self._config.batch_preview_snapshot_ttl_sec,
+        )
+
         return BatchReissuePreviewResponse(
+            snapshot_id=snapshot["id"],
+            snapshot_expires_at=snapshot["expires_at"],
             eligible_count=eligible_count,
             excluded_count=excluded_count,
             items=items,
@@ -240,6 +265,21 @@ class NotificationService:
             return False, ExclusionReason.IDEMPOTENCY_KEY_CONFLICT
         return True, None
 
+    def _task_matches_filter(
+        self,
+        task: dict,
+        filter_conditions: dict,
+    ) -> bool:
+        if filter_conditions.get("state") and task["state"] != filter_conditions["state"]:
+            return False
+        if filter_conditions.get("channel") and task["channel"] != filter_conditions["channel"]:
+            return False
+        if filter_conditions.get("created_from") and task["created_at"] < filter_conditions["created_from"]:
+            return False
+        if filter_conditions.get("created_to") and task["created_at"] > filter_conditions["created_to"]:
+            return False
+        return True
+
     def submit_batch_reissue(
         self,
         state: Optional[str],
@@ -248,38 +288,156 @@ class NotificationService:
         created_to: Optional[str],
         operator: str,
         operator_note: str,
-    ) -> BatchReissueOrderResponse:
-        candidates = self._db.filter_candidates(
-            state=state,
-            channel=channel,
-            created_from=created_from,
-            created_to=created_to,
-            limit=self._config.batch_reissue_limit,
-        )
-        eligible_items = []
-        excluded_items = []
-        for task in candidates:
-            eligible, reason = self._check_reissue_eligibility(task)
-            if eligible:
-                eligible_items.append(task)
-            else:
-                excluded_items.append((task, reason))
+        snapshot_id: Optional[str] = None,
+    ) -> BatchReissueSubmitResponse:
+        invalid_tasks: list[DriftedTaskItem] = []
+        expired_snapshot = False
+        used_snapshot_id = None
 
-        total_count = len(candidates)
-        eligible_count = len(eligible_items)
-        excluded_count = len(excluded_items)
+        if snapshot_id:
+            used_snapshot_id = snapshot_id
+            self._db.mark_snapshot_expired_if_needed(snapshot_id)
+            snapshot = self._db.get_preview_snapshot(snapshot_id)
 
-        order = self._db.create_batch_order(
-            operator=operator,
-            operator_note=operator_note,
-            status=BatchOrderStatus.SUBMITTED.value,
-            total_count=total_count,
-            eligible_count=eligible_count,
-            excluded_count=excluded_count,
-        )
-        order_id = order["id"]
+            if not snapshot:
+                raise ValueError(f"Snapshot not found: {snapshot_id}")
 
-        for task in eligible_items:
+            if snapshot["status"] == SnapshotStatus.CONSUMED.value:
+                raise ValueError(f"Snapshot already consumed by order: {snapshot.get('consumed_by_order_id')}")
+
+            if snapshot["status"] == SnapshotStatus.IMPORTED.value:
+                raise ValueError(f"Snapshot already imported and bound to order: {snapshot.get('consumed_by_order_id')}")
+
+            if snapshot["status"] == SnapshotStatus.EXPIRED.value:
+                expired_snapshot = True
+                raise ValueError(f"Snapshot expired: {snapshot_id}")
+
+            candidate_ids = snapshot["candidate_task_ids"]
+            filter_conditions = snapshot["filter_conditions"]
+
+            eligible_tasks = []
+            excluded_tasks = []
+
+            for task_id in candidate_ids:
+                task = self._db.get_task(task_id)
+                preview_item_map = {p["task_id"]: p for p in snapshot["preview_items"]}
+                preview_item = preview_item_map.get(task_id, {})
+
+                if not task:
+                    invalid_tasks.append(DriftedTaskItem(
+                        task_id=task_id,
+                        idempotency_key=preview_item.get("idempotency_key", "unknown"),
+                        original_state=preview_item.get("state", "unknown"),
+                        current_state=None,
+                        drift_reason=ExclusionReason.TASK_NOT_FOUND,
+                    ))
+                    excluded_tasks.append(({
+                        "id": task_id,
+                        "idempotency_key": preview_item.get("idempotency_key", "unknown"),
+                        "recipient": preview_item.get("recipient", "unknown"),
+                        "channel": preview_item.get("channel", "unknown"),
+                        "state": "not_found",
+                    }, ExclusionReason.TASK_NOT_FOUND))
+                    continue
+
+                eligible, reason = self._check_reissue_eligibility(task)
+                if not eligible:
+                    invalid_tasks.append(DriftedTaskItem(
+                        task_id=task_id,
+                        idempotency_key=task["idempotency_key"],
+                        original_state=preview_item.get("state", task["state"]),
+                        current_state=task["state"],
+                        drift_reason=reason or ExclusionReason.STATE_DRIFTED,
+                    ))
+                    excluded_tasks.append((task, reason))
+                    continue
+
+                if not self._task_matches_filter(task, filter_conditions):
+                    invalid_tasks.append(DriftedTaskItem(
+                        task_id=task_id,
+                        idempotency_key=task["idempotency_key"],
+                        original_state=preview_item.get("state", task["state"]),
+                        current_state=task["state"],
+                        drift_reason=ExclusionReason.NO_LONGER_MATCHES_FILTER,
+                    ))
+                    excluded_tasks.append((task, ExclusionReason.NO_LONGER_MATCHES_FILTER))
+                    continue
+
+                eligible_tasks.append(task)
+
+            total_count = len(candidate_ids)
+            eligible_count = len(eligible_tasks)
+            excluded_count = len(excluded_tasks)
+            drifted_count = len(invalid_tasks)
+
+            order = self._db.create_batch_order(
+                operator=operator,
+                operator_note=operator_note,
+                status=BatchOrderStatus.SUBMITTED.value,
+                total_count=total_count,
+                eligible_count=eligible_count,
+                excluded_count=excluded_count,
+            )
+            order_id = order["id"]
+
+            self._db.update_snapshot_status(
+                snapshot_id=snapshot_id,
+                status=SnapshotStatus.CONSUMED.value,
+                consumed_by_order_id=order_id,
+            )
+
+            self._db.insert_batch_log(
+                order_id=order_id,
+                task_id=None,
+                action="snapshot_validated",
+                result=f"snapshot_id={snapshot_id},eligible={eligible_count},excluded={excluded_count},drifted={drifted_count}",
+                operator=operator,
+                operator_note=operator_note,
+            )
+
+            for dt in invalid_tasks:
+                self._db.insert_batch_log(
+                    order_id=order_id,
+                    task_id=dt.task_id,
+                    action="snapshot_conflict",
+                    result=f"reason={dt.drift_reason.value},original_state={dt.original_state},current_state={dt.current_state or 'N/A'}",
+                    operator=operator,
+                    operator_note=None,
+                )
+
+        else:
+            candidates = self._db.filter_candidates(
+                state=state,
+                channel=channel,
+                created_from=created_from,
+                created_to=created_to,
+                limit=self._config.batch_reissue_limit,
+            )
+            eligible_tasks = []
+            excluded_tasks = []
+            for task in candidates:
+                eligible, reason = self._check_reissue_eligibility(task)
+                if eligible:
+                    eligible_tasks.append(task)
+                else:
+                    excluded_tasks.append((task, reason))
+
+            total_count = len(candidates)
+            eligible_count = len(eligible_tasks)
+            excluded_count = len(excluded_tasks)
+            drifted_count = 0
+
+            order = self._db.create_batch_order(
+                operator=operator,
+                operator_note=operator_note,
+                status=BatchOrderStatus.SUBMITTED.value,
+                total_count=total_count,
+                eligible_count=eligible_count,
+                excluded_count=excluded_count,
+            )
+            order_id = order["id"]
+
+        for task in eligible_tasks:
             self._db.insert_batch_item(
                 order_id=order_id,
                 task_id=task["id"],
@@ -290,7 +448,7 @@ class NotificationService:
                 status=BatchItemStatus.PENDING.value,
             )
 
-        for task, reason in excluded_items:
+        for task, reason in excluded_tasks:
             self._db.insert_batch_item(
                 order_id=order_id,
                 task_id=task["id"],
@@ -306,12 +464,18 @@ class NotificationService:
             order_id=order_id,
             task_id=None,
             action="batch_submitted",
-            result=f"eligible={eligible_count},excluded={excluded_count}",
+            result=f"eligible={eligible_count},excluded={excluded_count},drifted={drifted_count}",
             operator=operator,
             operator_note=operator_note,
         )
 
-        return self._build_order_response(order_id)
+        return self._build_submit_response(
+            order_id=order_id,
+            invalid_tasks=invalid_tasks,
+            drifted_count=drifted_count,
+            expired_snapshot=expired_snapshot,
+            snapshot_id=used_snapshot_id,
+        )
 
     def process_batch_reissue(self, order_id: str) -> BatchReissueOrderResponse:
         order = self._db.get_batch_order(order_id)
@@ -455,10 +619,55 @@ class NotificationService:
 
     def export_batch_reissue(self, order_id: str) -> BatchReissueExportData:
         order_resp = self.get_batch_order(order_id)
+
+        items = self._db.get_batch_items(order_id)
+        snapshot = self._db.get_snapshot_by_order_id(order_id)
+        snapshot_id = None
+        snapshot_data = None
+        if snapshot:
+            snapshot_id = snapshot["id"]
+            snapshot_data = PreviewSnapshotData(
+                candidate_task_ids=snapshot["candidate_task_ids"],
+                filter_conditions=snapshot["filter_conditions"],
+                eligible_count=snapshot["eligible_count"],
+                excluded_count=snapshot["excluded_count"],
+                preview_items=snapshot["preview_items"],
+            )
+            version = "1.1"
+        else:
+            version = "1.0"
+
+        if not snapshot_data:
+            candidate_ids = [i["task_id"] for i in items]
+            eligible_count = sum(1 for i in items if i["status"] == BatchItemStatus.PENDING.value)
+            excluded_count = sum(1 for i in items if i["status"] == BatchItemStatus.EXCLUDED.value)
+            preview_items = [
+                {
+                    "task_id": i["task_id"],
+                    "idempotency_key": i["idempotency_key"],
+                    "recipient": i["recipient"],
+                    "channel": i["channel"],
+                    "state": i["original_state"],
+                    "created_at": "",
+                    "eligible": i["status"] != BatchItemStatus.EXCLUDED.value,
+                    "exclusion_reason": i.get("exclusion_reason"),
+                }
+                for i in items
+            ]
+            snapshot_data = PreviewSnapshotData(
+                candidate_task_ids=candidate_ids,
+                filter_conditions={},
+                eligible_count=eligible_count,
+                excluded_count=excluded_count,
+                preview_items=preview_items,
+            )
+
         return BatchReissueExportData(
-            version="1.0",
+            version=version,
             exported_at=datetime.now(timezone.utc).isoformat(),
             order=order_resp,
+            snapshot_id=snapshot_id,
+            snapshot=snapshot_data if snapshot_id else None,
         )
 
     def import_batch_reissue(
@@ -473,6 +682,8 @@ class NotificationService:
 
         imported_order = data["order"]
         imported_items = imported_order.get("items", [])
+        imported_snapshot = data.get("snapshot")
+        imported_snapshot_id = data.get("snapshot_id")
 
         eligible_items = []
         excluded_items = []
@@ -500,6 +711,32 @@ class NotificationService:
         )
         new_order_id = order["id"]
 
+        if imported_snapshot:
+            filter_conditions = imported_snapshot.get("filter_conditions", {})
+            candidate_ids = imported_snapshot.get("candidate_task_ids", [])
+            snapshot_preview_items = imported_snapshot.get("preview_items", [])
+            new_snapshot = self._db.create_preview_snapshot(
+                candidate_task_ids=candidate_ids,
+                filter_conditions=filter_conditions,
+                eligible_count=imported_snapshot.get("eligible_count", eligible_count),
+                excluded_count=imported_snapshot.get("excluded_count", excluded_count),
+                preview_items=snapshot_preview_items,
+                ttl_seconds=self._config.batch_preview_snapshot_ttl_sec,
+            )
+            self._db.update_snapshot_status(
+                snapshot_id=new_snapshot["id"],
+                status=SnapshotStatus.IMPORTED.value,
+                consumed_by_order_id=new_order_id,
+            )
+            self._db.insert_batch_log(
+                order_id=new_order_id,
+                task_id=None,
+                action="snapshot_imported",
+                result=f"imported_snapshot_id={imported_snapshot_id or 'N/A'},new_snapshot_id={new_snapshot['id']}",
+                operator=operator,
+                operator_note=operator_note,
+            )
+
         for item_data in eligible_items:
             task = self._db.get_task(item_data["task_id"])
             if not task:
@@ -511,7 +748,7 @@ class NotificationService:
                     channel=item_data["channel"],
                     original_state=item_data.get("original_state", "unknown"),
                     status=BatchItemStatus.EXCLUDED.value,
-                    exclusion_reason=ExclusionReason.IDEMPOTENCY_KEY_CONFLICT.value,
+                    exclusion_reason=ExclusionReason.TASK_NOT_FOUND.value,
                 )
                 excluded_count += 1
                 eligible_count -= 1
@@ -598,6 +835,10 @@ class NotificationService:
             )
             for i in items
         ]
+        snapshot_id = None
+        snapshot = self._db.get_snapshot_by_order_id(order_id)
+        if snapshot:
+            snapshot_id = snapshot["id"]
         return BatchReissueOrderResponse(
             id=order["id"],
             operator=order["operator"],
@@ -609,4 +850,31 @@ class NotificationService:
             created_at=order["created_at"],
             updated_at=order["updated_at"],
             items=item_responses,
+            snapshot_id=snapshot_id,
+        )
+
+    def _build_submit_response(
+        self,
+        order_id: str,
+        invalid_tasks: list[DriftedTaskItem],
+        drifted_count: int,
+        expired_snapshot: bool,
+        snapshot_id: Optional[str],
+    ) -> BatchReissueSubmitResponse:
+        order_resp = self._build_order_response(order_id)
+        return BatchReissueSubmitResponse(
+            id=order_resp.id,
+            operator=order_resp.operator,
+            operator_note=order_resp.operator_note,
+            status=order_resp.status,
+            total_count=order_resp.total_count,
+            eligible_count=order_resp.eligible_count,
+            excluded_count=order_resp.excluded_count,
+            drifted_count=drifted_count,
+            expired_snapshot=expired_snapshot,
+            invalid_tasks=invalid_tasks,
+            created_at=order_resp.created_at,
+            updated_at=order_resp.updated_at,
+            items=order_resp.items,
+            snapshot_id=snapshot_id,
         )

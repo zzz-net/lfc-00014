@@ -17,6 +17,7 @@ from models import (
     BatchReissuePreviewResponse,
     BatchReissueSubmitRequest,
     BatchReissueOrderResponse,
+    BatchReissueSubmitResponse,
     BatchReissueListResponse,
     BatchReissueExportData,
     BatchReissueImportRequest,
@@ -161,6 +162,7 @@ def get_current_config():
         "sim_temp_fail_rate": config.sim_temp_fail_rate,
         "sim_perm_fail_rate": config.sim_perm_fail_rate,
         "batch_reissue_limit": config.batch_reissue_limit,
+        "batch_preview_snapshot_ttl_sec": config.batch_preview_snapshot_ttl_sec,
     }
 
 
@@ -184,7 +186,7 @@ def preview_batch_reissue(req: BatchReissueFilterRequest):
 
 @app.post(
     "/batch-reissue/submit",
-    response_model=BatchReissueOrderResponse,
+    response_model=BatchReissueSubmitResponse,
     responses={400: {"model": ErrorResponse}},
 )
 def submit_batch_reissue(req: BatchReissueSubmitRequest):
@@ -195,6 +197,7 @@ def submit_batch_reissue(req: BatchReissueSubmitRequest):
             channel=req.channel,
             created_from=req.created_from,
             created_to=req.created_to,
+            snapshot_id=req.snapshot_id,
             operator=req.operator,
             operator_note=req.operator_note,
         )

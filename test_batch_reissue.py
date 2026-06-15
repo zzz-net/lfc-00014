@@ -693,6 +693,516 @@ def test_batch_submit_still_requires_operator():
     print("OK: 提交端校验未被削弱\n")
 
 
+def test_snapshot_preview_then_submit():
+    print("\n" + "=" * 60)
+    print("TEST 13: [快照] 预览锁定 -> 带 snapshot_id 提交")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(3):
+        key = f"snap-ps-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"snap{i}@test.com",
+            "channel": "sms", "payload": {"idx": i}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 预览获取 snapshot_id：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    assert c == 200
+    snapshot_id = preview.get("snapshot_id")
+    expires_at = preview.get("snapshot_expires_at")
+    print(f"    snapshot_id={snapshot_id[:8] if snapshot_id else 'None'}")
+    print(f"    expires_at={expires_at}")
+    print(f"    eligible={preview['eligible_count']} excluded={preview['excluded_count']}")
+
+    assert snapshot_id is not None, "预览必须返回 snapshot_id"
+    assert expires_at is not None, "预览必须返回 snapshot_expires_at"
+    assert preview["eligible_count"] >= 3
+
+    print("  [Step 2] 用 snapshot_id 提交：")
+    c, submit_result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "snapshot_op",
+        "operator_note": "使用快照提交测试"
+    })
+    assert c == 200, f"期望 200，实际 {c}: {submit_result}"
+    print(f"    order_id={submit_result['id'][:8]}")
+    print(f"    total={submit_result['total_count']} eligible={submit_result['eligible_count']}")
+    print(f"    drifted={submit_result['drifted_count']} invalid_tasks={len(submit_result['invalid_tasks'])}")
+    print(f"    snapshot_id in response={submit_result.get('snapshot_id', 'N/A')[:8] if submit_result.get('snapshot_id') else 'None'}")
+
+    assert submit_result["drifted_count"] == 0
+    assert len(submit_result["invalid_tasks"]) == 0
+    assert submit_result["snapshot_id"] == snapshot_id
+    assert submit_result["eligible_count"] >= 3
+
+    print("  [Step 3] 快照状态应为 consumed：")
+    c, logs = api("GET", f"/batch-reissue/{submit_result['id']}/logs")
+    snap_validated_logs = [l for l in logs if l["action"] == "snapshot_validated"]
+    snap_submitted_logs = [l for l in logs if l["action"] == "batch_submitted"]
+    print(f"    snapshot_validated logs: {len(snap_validated_logs)}")
+    print(f"    batch_submitted logs: {len(snap_submitted_logs)}")
+    assert len(snap_validated_logs) == 1
+    assert "snapshot_id=" in snap_validated_logs[0]["result"]
+    assert len(snap_submitted_logs) == 1
+    assert "drifted=" in snap_submitted_logs[0]["result"]
+
+    print("  [Step 4] 执行处理并验证：")
+    c, process_result = api("POST", f"/batch-reissue/{submit_result['id']}/process")
+    assert process_result["status"] == "completed"
+    for tid in dead_ids:
+        c, task = api("GET", f"/tasks/{tid}")
+        assert task["state"] == "delivered"
+
+    print("  [Step 5] 已消费快照不能重复提交：")
+    c, retry_result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "snapshot_op2",
+        "operator_note": "重复消费快照"
+    })
+    print(f"    重复提交状态: {c}")
+    assert c == 400, f"期望 400，实际 {c}"
+    assert "already consumed" in retry_result["detail"]
+
+    conn.close()
+    print("OK: 预览->快照提交->防重复消费 全部正常\n")
+
+
+def test_snapshot_state_drift_conflict():
+    print("\n" + "=" * 60)
+    print("TEST 14: [快照] 预览后状态漂移，提交时校验并返回冲突")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(3):
+        key = f"snap-drift-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"drift{i}@test.com",
+            "channel": "sms", "payload": {"idx": i}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 预览：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snapshot_id = preview["snapshot_id"]
+    eligible_items = [i for i in preview["items"] if i["eligible"] and i["task_id"] in dead_ids]
+    print(f"    snapshot_id={snapshot_id[:8]} eligible={len(eligible_items)}")
+    assert len(eligible_items) == 3
+
+    print("  [Step 2] 模拟运营查看期间，任务0已被人工恢复为 delivered：")
+    conn.execute("UPDATE tasks SET state = 'delivered', next_retry_at = NULL WHERE id = ?", (dead_ids[0],))
+    conn.commit()
+    print(f"    task {dead_ids[0][:8]} -> delivered")
+
+    print("  [Step 3] 模拟任务1被别的批次占用，现在是 retrying：")
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    conn.execute("UPDATE tasks SET state = 'retrying', attempt_count = 1, next_retry_at = ? WHERE id = ?", (future, dead_ids[1]))
+    conn.commit()
+    print(f"    task {dead_ids[1][:8]} -> retrying")
+
+    print("  [Step 4] 用快照提交，应检测到 2 个漂移：")
+    c, submit_result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "drift_op",
+        "operator_note": "状态漂移冲突测试"
+    })
+    assert c == 200, f"期望 200，实际 {c}: {submit_result}"
+    print(f"    order_id={submit_result['id'][:8]}")
+    print(f"    eligible={submit_result['eligible_count']} excluded={submit_result['excluded_count']}")
+    print(f"    drifted_count={submit_result['drifted_count']}")
+    print(f"    invalid_tasks count={len(submit_result['invalid_tasks'])}")
+
+    assert submit_result["drifted_count"] >= 2
+    assert len(submit_result["invalid_tasks"]) >= 2
+
+    drift_reasons = {dt["task_id"]: dt["drift_reason"] for dt in submit_result["invalid_tasks"]}
+    print(f"    drift reasons:")
+    for tid, reason in drift_reasons.items():
+        if tid in dead_ids:
+            print(f"      {tid[:8]} -> {reason}")
+    assert dead_ids[0] in drift_reasons
+    assert drift_reasons[dead_ids[0]] == "already_delivered"
+    assert dead_ids[1] in drift_reasons
+    assert drift_reasons[dead_ids[1]] == "currently_retrying"
+
+    excluded_in_items = [i for i in submit_result["items"] if i["status"] == "excluded"]
+    print(f"    excluded items count in order: {len(excluded_in_items)}")
+    assert len(excluded_in_items) >= 2
+
+    print("  [Step 5] 批次日志包含 snapshot_conflict：")
+    c, logs = api("GET", f"/batch-reissue/{submit_result['id']}/logs")
+    conflict_logs = [l for l in logs if l["action"] == "snapshot_conflict"]
+    print(f"    snapshot_conflict logs: {len(conflict_logs)}")
+    assert len(conflict_logs) >= 2
+    for cl in conflict_logs:
+        print(f"      task={cl['task_id'][:8] if cl['task_id'] else 'N/A'} result={cl['result']}")
+
+    conn.close()
+    print("OK: 状态漂移冲突检测与日志记录正常\n")
+
+
+def test_snapshot_expiry():
+    print("\n" + "=" * 60)
+    print("TEST 15: [快照] 快照过期后不能提交")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    key = f"snap-exp-{ts}"
+    c, t = api("POST", "/tasks", {
+        "idempotency_key": key, "recipient": "exp@test.com",
+        "channel": "sms", "payload": {}
+    })
+    tid = t["id"]
+    conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+    conn.commit()
+
+    print("  [Step 1] 预览获取 snapshot：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snapshot_id = preview["snapshot_id"]
+    print(f"    snapshot_id={snapshot_id[:8]}")
+
+    print("  [Step 2] 手动把快照 expires_at 改为过去，模拟过期：")
+    past = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    conn.execute(
+        "UPDATE batch_reissue_snapshots SET expires_at = ?, status = 'active' WHERE id = ?",
+        (past, snapshot_id)
+    )
+    conn.commit()
+
+    print("  [Step 3] 提交应返回过期错误：")
+    c, result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "exp_op",
+        "operator_note": "过期快照提交"
+    })
+    print(f"    status={c} detail={result.get('detail', '')}")
+    assert c == 400
+    assert "expired" in result["detail"].lower() or "Snapshot expired" in result["detail"]
+
+    conn.close()
+    print("OK: 快照过期校验正常\n")
+
+
+def test_snapshot_restart_recovery():
+    print("\n" + "=" * 60)
+    print("TEST 16: [快照] 服务重启后快照仍可恢复使用")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(2):
+        key = f"snap-restart-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"restart{i}@test.com",
+            "channel": "sms", "payload": {}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 预览：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snapshot_id = preview["snapshot_id"]
+    print(f"    snapshot_id={snapshot_id[:8]}")
+
+    print("  [Step 2] 模拟服务重启（reload 模块）：")
+    import importlib as il
+    import database
+    import service
+    import config
+    il.reload(config)
+    il.reload(database)
+    il.reload(service)
+
+    from database import Database
+    from service import NotificationService
+    from config import get_config
+
+    cfg = get_config()
+    db = Database(cfg)
+    svc = NotificationService(db, cfg)
+
+    print("  [Step 3] 重启后直接从 DB 读取快照验证仍然存在：")
+    recovered = db.get_preview_snapshot(snapshot_id)
+    print(f"    快照存在: {recovered is not None}")
+    print(f"    快照状态: {recovered['status'] if recovered else 'N/A'}")
+    print(f"    候选任务数: {len(recovered['candidate_task_ids']) if recovered else 0}")
+    assert recovered is not None
+    assert recovered["status"] == "active"
+    assert len(recovered["candidate_task_ids"]) >= 2
+
+    print("  [Step 4] 重启后用快照继续提交：")
+    c, submit_result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "restart_op",
+        "operator_note": "重启后用快照继续提交"
+    })
+    assert c == 200
+    print(f"    order_id={submit_result['id'][:8]}")
+    print(f"    eligible={submit_result['eligible_count']} drifted={submit_result['drifted_count']}")
+    assert submit_result["drifted_count"] == 0
+    assert submit_result["eligible_count"] >= 2
+
+    print("  [Step 5] 处理并验证任务：")
+    c, process_result = api("POST", f"/batch-reissue/{submit_result['id']}/process")
+    assert process_result["status"] == "completed"
+    for tid in dead_ids:
+        c, task = api("GET", f"/tasks/{tid}")
+        assert task["state"] == "delivered"
+
+    conn.close()
+    print("OK: 快照重启恢复与继续提交流程正常\n")
+
+
+def test_snapshot_export_import_keep_snapshot():
+    print("\n" + "=" * 60)
+    print("TEST 17: [快照] 导出包含快照，导入后保留快照且不能重复提交")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(2):
+        key = f"snap-export-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"expimp{i}@test.com",
+            "channel": "sms", "payload": {}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 预览 -> 快照提交：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snapshot_id = preview["snapshot_id"]
+
+    c, order = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "exp_op",
+        "operator_note": "导出前提交"
+    })
+    order_id = order["id"]
+    print(f"    order_id={order_id[:8]} snapshot_id={snapshot_id[:8]}")
+
+    print("  [Step 2] 导出，验证包含快照信息：")
+    c, export_data = api("GET", f"/batch-reissue/{order_id}/export")
+    print(f"    version={export_data['version']}")
+    print(f"    has snapshot_id: {'snapshot_id' in export_data and export_data['snapshot_id'] is not None}")
+    print(f"    has snapshot data: {export_data.get('snapshot') is not None}")
+
+    assert export_data["version"] == "1.1"
+    assert export_data.get("snapshot_id") is not None
+    assert export_data.get("snapshot") is not None
+    assert "candidate_task_ids" in export_data["snapshot"]
+    assert "filter_conditions" in export_data["snapshot"]
+
+    export_json = json.dumps(export_data)
+
+    print("  [Step 3] 导入，验证快照被恢复并记录 snapshot_imported 日志：")
+    c, imported = api("POST", "/batch-reissue/import", {
+        "import_data": export_json,
+        "operator": "imp_op",
+        "operator_note": "导入带快照的批次"
+    })
+    new_order_id = imported["id"]
+    print(f"    imported order_id={new_order_id[:8]}")
+    print(f"    status={imported['status']} pending={len([i for i in imported['items'] if i['status'] == 'pending'])}")
+
+    assert imported["status"] == "imported"
+
+    c, import_logs = api("GET", f"/batch-reissue/{new_order_id}/logs")
+    snap_imported_logs = [l for l in import_logs if l["action"] == "snapshot_imported"]
+    print(f"    snapshot_imported logs: {len(snap_imported_logs)}")
+    assert len(snap_imported_logs) == 1
+    assert "new_snapshot_id=" in snap_imported_logs[0]["result"]
+
+    print("  [Step 4] 导入后执行处理：")
+    c, processed = api("POST", f"/batch-reissue/{new_order_id}/process")
+    assert processed["status"] == "completed"
+    success_count = sum(1 for i in processed["items"] if i["status"] == "success")
+    print(f"    success_count={success_count}")
+    assert success_count >= 2
+
+    print("  [Step 5] 导入后快照防重复提交（新快照已 consumed，不能再 submit）：")
+    c, order_detail = api("GET", f"/batch-reissue/{new_order_id}")
+    new_snapshot_id = order_detail.get("snapshot_id")
+    print(f"    导入后订单新快照: {new_snapshot_id[:8] if new_snapshot_id else None}")
+    if new_snapshot_id:
+        c, dup_submit = api("POST", "/batch-reissue/submit", {
+            "snapshot_id": new_snapshot_id,
+            "operator": "dup_op",
+            "operator_note": "重复提交导入后快照"
+        })
+        print(f"    重复提交状态: {c}")
+        assert c == 400
+        assert "already consumed" in dup_submit["detail"] or "already imported" in dup_submit["detail"]
+
+    for tid in dead_ids:
+        c, task = api("GET", f"/tasks/{tid}")
+        assert task["state"] == "delivered"
+
+    conn.close()
+    print("OK: 导出包含快照、导入保留快照、防重复提交全部正常\n")
+
+
+def test_snapshot_log_audit_trail():
+    print("\n" + "=" * 60)
+    print("TEST 18: [快照] 批次日志完整审计：创建/校验/过期/冲突")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_key = f"snap-log-{ts}"
+    c, t = api("POST", "/tasks", {
+        "idempotency_key": dead_key, "recipient": "log@test.com",
+        "channel": "sms", "payload": {}
+    })
+    tid = t["id"]
+    conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+    conn.commit()
+
+    print("  [Step 1] 预览 -> 提交（无漂移），验证日志：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snap1_id = preview["snapshot_id"]
+    c, submit1 = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap1_id,
+        "operator": "log_op",
+        "operator_note": "日志审计测试"
+    })
+    order1_id = submit1["id"]
+    c, logs1 = api("GET", f"/batch-reissue/{order1_id}/logs")
+    print(f"  Order1 logs:")
+    for l in logs1:
+        print(f"    [{l['action']}] {l['result'] or ''} op={l['operator']}")
+    actions1 = {l["action"] for l in logs1}
+    assert "snapshot_validated" in actions1
+    assert "batch_submitted" in actions1
+
+    print("  [Step 2] 预览 -> 漂移 -> 提交，验证冲突日志：")
+    c, preview2 = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snap2_id = preview2["snapshot_id"]
+    conn.execute("UPDATE tasks SET state = 'delivered', next_retry_at = NULL WHERE id = ?", (tid,))
+    conn.commit()
+    c, submit2 = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap2_id,
+        "operator": "log_op2",
+        "operator_note": "漂移日志测试"
+    })
+    order2_id = submit2["id"]
+    c, logs2 = api("GET", f"/batch-reissue/{order2_id}/logs")
+    print(f"  Order2 logs:")
+    for l in logs2:
+        print(f"    [{l['action']}] task={l.get('task_id', 'N/A')[:8] if l.get('task_id') else 'N/A'} {l['result'] or ''}")
+    actions2 = {l["action"] for l in logs2}
+    assert "snapshot_validated" in actions2
+    assert "snapshot_conflict" in actions2
+    assert "batch_submitted" in actions2
+
+    print("  [Step 3] 过期快照不再写无 order 的日志，直接返回 400 即可：")
+    c, preview3 = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snap3_id = preview3["snapshot_id"]
+    past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    conn.execute(
+        "UPDATE batch_reissue_snapshots SET expires_at = ? WHERE id = ?",
+        (past, snap3_id)
+    )
+    conn.commit()
+    c, _ = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap3_id,
+        "operator": "exp_log",
+        "operator_note": "过期日志测试"
+    })
+    assert c == 400
+    print("    过期快照提交返回 400，符合预期")
+
+    conn.close()
+    print("OK: 快照创建/校验/冲突日志完整记录\n")
+
+
+def test_snapshot_no_longer_matches_filter():
+    print("\n" + "=" * 60)
+    print("TEST 19: [快照] 预览后任务不再命中筛选条件")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_key = f"snap-filter-{ts}"
+    c, t = api("POST", "/tasks", {
+        "idempotency_key": dead_key, "recipient": "filter@test.com",
+        "channel": "sms", "payload": {}
+    })
+    tid = t["id"]
+    conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+    conn.commit()
+
+    print("  [Step 1] 按 dead_letter+sms 预览：")
+    c, preview = api("POST", "/batch-reissue/preview", {
+        "state": "dead_letter", "channel": "sms"
+    })
+    snapshot_id = preview["snapshot_id"]
+    eligible_items = [i for i in preview["items"] if i["eligible"] and i["task_id"] == tid]
+    print(f"    snapshot_id={snapshot_id[:8]} eligible in preview={len(eligible_items)}")
+    assert len(eligible_items) == 1
+
+    print("  [Step 2] 任务 channel 被改成 email，不再命中筛选：")
+    conn.execute("UPDATE tasks SET channel = 'email' WHERE id = ?", (tid,))
+    conn.commit()
+
+    print("  [Step 3] 用快照提交，应检测到 no_longer_matches_filter：")
+    c, submit_result = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snapshot_id,
+        "operator": "filter_op",
+        "operator_note": "筛选条件漂移测试"
+    })
+    assert c == 200
+    print(f"    drifted_count={submit_result['drifted_count']}")
+    drift_reasons = [dt["drift_reason"] for dt in submit_result["invalid_tasks"] if dt["task_id"] == tid]
+    print(f"    drift_reason for task: {drift_reasons}")
+    assert len(drift_reasons) == 1
+    assert drift_reasons[0] == "no_longer_matches_filter"
+
+    conn.close()
+    print("OK: 筛选条件不命中的漂移检测正常\n")
+
+
 if __name__ == "__main__":
     test_mode = sys.argv[1] if len(sys.argv) > 1 else "all"
 
@@ -711,6 +1221,13 @@ if __name__ == "__main__":
             test_batch_preview_does_not_require_operator,
             test_batch_preview_full_workflow_preview_then_submit,
             test_batch_submit_still_requires_operator,
+            test_snapshot_preview_then_submit,
+            test_snapshot_state_drift_conflict,
+            test_snapshot_expiry,
+            test_snapshot_restart_recovery,
+            test_snapshot_export_import_keep_snapshot,
+            test_snapshot_log_audit_trail,
+            test_snapshot_no_longer_matches_filter,
         ]
     elif test_mode == "preview":
         tests = [
@@ -732,6 +1249,16 @@ if __name__ == "__main__":
         tests = [test_batch_restart_regression]
     elif test_mode == "filter":
         tests = [test_batch_filter_by_channel_and_time]
+    elif test_mode == "snapshot":
+        tests = [
+            test_snapshot_preview_then_submit,
+            test_snapshot_state_drift_conflict,
+            test_snapshot_expiry,
+            test_snapshot_restart_recovery,
+            test_snapshot_export_import_keep_snapshot,
+            test_snapshot_log_audit_trail,
+            test_snapshot_no_longer_matches_filter,
+        ]
 
     passed = 0
     failed = 0
