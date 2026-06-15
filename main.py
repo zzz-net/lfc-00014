@@ -13,6 +13,7 @@ from models import (
     TaskListResponse,
     AttemptLogResponse,
     ErrorResponse,
+    BatchReissueFilterRequest,
     BatchReissuePreviewResponse,
     BatchReissueSubmitRequest,
     BatchReissueOrderResponse,
@@ -168,7 +169,7 @@ def get_current_config():
     response_model=BatchReissuePreviewResponse,
     responses={400: {"model": ErrorResponse}},
 )
-def preview_batch_reissue(req: BatchReissueSubmitRequest):
+def preview_batch_reissue(req: BatchReissueFilterRequest):
     svc = _get_service()
     try:
         return svc.preview_batch_reissue(
