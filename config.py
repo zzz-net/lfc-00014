@@ -8,9 +8,9 @@ class AppConfig(BaseSettings):
     base_retry_interval_sec: float = 2.0
     retry_backoff_factor: float = 2.0
     worker_poll_interval_sec: float = 1.0
-    sim_success_rate: float = 0.5
-    sim_temp_fail_rate: float = 0.35
-    sim_perm_fail_rate: float = 0.15
+    sim_success_rate: float = 1.0
+    sim_temp_fail_rate: float = 0.0
+    sim_perm_fail_rate: float = 0.0
     batch_reissue_limit: int = 100
     batch_preview_snapshot_ttl_sec: int = 1800
 

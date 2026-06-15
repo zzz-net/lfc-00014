@@ -51,6 +51,7 @@ class ExclusionReason(str, Enum):
     STATE_DRIFTED = "state_drifted"
     NO_LONGER_MATCHES_FILTER = "no_longer_matches_filter"
     TASK_NOT_FOUND = "task_not_found"
+    ALREADY_IN_BATCH = "already_in_batch"
 
 
 class SubmitTaskRequest(BaseModel):

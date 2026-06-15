@@ -15,7 +15,11 @@ os.environ["NQ_WORKER_POLL_INTERVAL_SEC"] = "0.3"
 os.environ["NQ_MAX_RETRIES"] = "3"
 os.environ["NQ_BATCH_REISSUE_LIMIT"] = "100"
 
-BASE = "http://localhost:8001"
+BASE = os.environ.get("TEST_API_BASE", "http://localhost:8001")
+
+
+def _default_db_path():
+    return os.environ.get("TEST_DB_PATH", "notify_queue.db")
 
 
 def api(method, path, data=None):
@@ -33,7 +37,9 @@ def api(method, path, data=None):
         return e.code, json.loads(e.read())
 
 
-def direct_conn(db_path="notify_queue.db"):
+def direct_conn(db_path=None):
+    if db_path is None:
+        db_path = _default_db_path()
     conn = sqlite3.connect(db_path, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
@@ -726,7 +732,8 @@ def test_snapshot_preview_then_submit():
 
     assert snapshot_id is not None, "预览必须返回 snapshot_id"
     assert expires_at is not None, "预览必须返回 snapshot_expires_at"
-    assert preview["eligible_count"] >= 3
+    my_eligible_in_preview = [i for i in preview["items"] if i["task_id"] in dead_ids and i["eligible"]]
+    assert len(my_eligible_in_preview) == 3
 
     print("  [Step 2] 用 snapshot_id 提交：")
     c, submit_result = api("POST", "/batch-reissue/submit", {
@@ -740,10 +747,12 @@ def test_snapshot_preview_then_submit():
     print(f"    drifted={submit_result['drifted_count']} invalid_tasks={len(submit_result['invalid_tasks'])}")
     print(f"    snapshot_id in response={submit_result.get('snapshot_id', 'N/A')[:8] if submit_result.get('snapshot_id') else 'None'}")
 
-    assert submit_result["drifted_count"] == 0
-    assert len(submit_result["invalid_tasks"]) == 0
+    my_invalid = [dt for dt in submit_result["invalid_tasks"] if dt["task_id"] in dead_ids]
+    assert len(my_invalid) == 0, f"我自己创建的任务不应漂移: {[(dt['task_id'][:8], dt['drift_reason']) for dt in my_invalid]}"
     assert submit_result["snapshot_id"] == snapshot_id
-    assert submit_result["eligible_count"] >= 3
+    c, ord_detail = api("GET", f"/batch-reissue/{submit_result['id']}")
+    my_pending = [i for i in ord_detail["items"] if i["task_id"] in dead_ids and i["status"] == "pending"]
+    assert len(my_pending) == 3
 
     print("  [Step 3] 快照状态应为 consumed：")
     c, logs = api("GET", f"/batch-reissue/{submit_result['id']}/logs")
@@ -834,25 +843,29 @@ def test_snapshot_state_drift_conflict():
 
     drift_reasons = {dt["task_id"]: dt["drift_reason"] for dt in submit_result["invalid_tasks"]}
     print(f"    drift reasons:")
-    for tid, reason in drift_reasons.items():
-        if tid in dead_ids:
-            print(f"      {tid[:8]} -> {reason}")
-    assert dead_ids[0] in drift_reasons
+    for tid in dead_ids:
+        if tid in drift_reasons:
+            print(f"      {tid[:8]} -> {drift_reasons[tid]}")
+    assert dead_ids[0] in drift_reasons, f"任务0 {dead_ids[0][:8]} 未检测到漂移，实际 drift_reasons keys={[k[:8] for k in drift_reasons.keys()]}"
     assert drift_reasons[dead_ids[0]] == "already_delivered"
-    assert dead_ids[1] in drift_reasons
+    assert dead_ids[1] in drift_reasons, f"任务1 {dead_ids[1][:8]} 未检测到漂移，实际 drift_reasons keys={[k[:8] for k in drift_reasons.keys()]}"
     assert drift_reasons[dead_ids[1]] == "currently_retrying"
+    assert dead_ids[2] not in drift_reasons, f"任务2 {dead_ids[2][:8]} 不应漂移，实际={drift_reasons.get(dead_ids[2])}"
 
-    excluded_in_items = [i for i in submit_result["items"] if i["status"] == "excluded"]
-    print(f"    excluded items count in order: {len(excluded_in_items)}")
-    assert len(excluded_in_items) >= 2
+    c, ord_detail = api("GET", f"/batch-reissue/{submit_result['id']}")
+    my_excluded = [i for i in ord_detail["items"] if i["task_id"] in dead_ids and i["status"] == "excluded"]
+    my_eligible = [i for i in ord_detail["items"] if i["task_id"] in dead_ids and i["status"] == "pending"]
+    print(f"    我创建的任务: excluded={len(my_excluded)} pending={len(my_eligible)}")
+    assert len(my_excluded) == 2
+    assert len(my_eligible) == 1
 
     print("  [Step 5] 批次日志包含 snapshot_conflict：")
     c, logs = api("GET", f"/batch-reissue/{submit_result['id']}/logs")
-    conflict_logs = [l for l in logs if l["action"] == "snapshot_conflict"]
-    print(f"    snapshot_conflict logs: {len(conflict_logs)}")
-    assert len(conflict_logs) >= 2
+    conflict_logs = [l for l in logs if l["action"] == "snapshot_conflict" and l.get("task_id") in dead_ids]
+    print(f"    我创建任务的 snapshot_conflict logs: {len(conflict_logs)}")
+    assert len(conflict_logs) == 2
     for cl in conflict_logs:
-        print(f"      task={cl['task_id'][:8] if cl['task_id'] else 'N/A'} result={cl['result']}")
+        print(f"      task={cl['task_id'][:8]} result={cl['result']}")
 
     conn.close()
     print("OK: 状态漂移冲突检测与日志记录正常\n")
@@ -952,10 +965,11 @@ def test_snapshot_restart_recovery():
     recovered = db.get_preview_snapshot(snapshot_id)
     print(f"    快照存在: {recovered is not None}")
     print(f"    快照状态: {recovered['status'] if recovered else 'N/A'}")
-    print(f"    候选任务数: {len(recovered['candidate_task_ids']) if recovered else 0}")
+    my_in_candidates = [tid for tid in recovered.get("candidate_task_ids", []) if tid in dead_ids]
+    print(f"    候选中包含我创建的任务数: {len(my_in_candidates)}")
     assert recovered is not None
     assert recovered["status"] == "active"
-    assert len(recovered["candidate_task_ids"]) >= 2
+    assert len(my_in_candidates) == 2
 
     print("  [Step 4] 重启后用快照继续提交：")
     c, submit_result = api("POST", "/batch-reissue/submit", {
@@ -966,8 +980,11 @@ def test_snapshot_restart_recovery():
     assert c == 200
     print(f"    order_id={submit_result['id'][:8]}")
     print(f"    eligible={submit_result['eligible_count']} drifted={submit_result['drifted_count']}")
-    assert submit_result["drifted_count"] == 0
-    assert submit_result["eligible_count"] >= 2
+    my_invalid = [dt for dt in submit_result["invalid_tasks"] if dt["task_id"] in dead_ids]
+    assert len(my_invalid) == 0
+    c, ord_detail = api("GET", f"/batch-reissue/{submit_result['id']}")
+    my_pending = [i for i in ord_detail["items"] if i["task_id"] in dead_ids and i["status"] == "pending"]
+    assert len(my_pending) == 2
 
     print("  [Step 5] 处理并验证任务：")
     c, process_result = api("POST", f"/batch-reissue/{submit_result['id']}/process")
@@ -1028,7 +1045,16 @@ def test_snapshot_export_import_keep_snapshot():
 
     export_json = json.dumps(export_data)
 
-    print("  [Step 3] 导入，验证快照被恢复并记录 snapshot_imported 日志：")
+    print("  [Step 3] 先关闭原订单（改为 completed，释放占用），再导入并验证快照被恢复：")
+    from models import BatchOrderStatus
+    conn.execute(
+        "UPDATE batch_reissue_orders SET status = ?, updated_at = ? WHERE id = ?",
+        (BatchOrderStatus.COMPLETED.value, datetime.now(timezone.utc).isoformat(), order_id)
+    )
+    conn.commit()
+    c, order1_after = api("GET", f"/batch-reissue/{order_id}")
+    print(f"    原订单关闭后 status={order1_after['status']}")
+
     c, imported = api("POST", "/batch-reissue/import", {
         "import_data": export_json,
         "operator": "imp_op",
@@ -1108,8 +1134,12 @@ def test_snapshot_log_audit_trail():
     for l in logs1:
         print(f"    [{l['action']}] {l['result'] or ''} op={l['operator']}")
     actions1 = {l["action"] for l in logs1}
+    assert "snapshot_created" in actions1
     assert "snapshot_validated" in actions1
     assert "batch_submitted" in actions1
+    snap_created_log = next(l for l in logs1 if l["action"] == "snapshot_created")
+    assert "snapshot_id=" in snap_created_log["result"]
+    assert "expires_at=" in snap_created_log["result"]
 
     print("  [Step 2] 预览 -> 漂移 -> 提交，验证冲突日志：")
     c, preview2 = api("POST", "/batch-reissue/preview", {
@@ -1133,7 +1163,7 @@ def test_snapshot_log_audit_trail():
     assert "snapshot_conflict" in actions2
     assert "batch_submitted" in actions2
 
-    print("  [Step 3] 过期快照不再写无 order 的日志，直接返回 400 即可：")
+    print("  [Step 3] 过期快照返回 400，并验证 DB 层 snapshot 状态可审计：")
     c, preview3 = api("POST", "/batch-reissue/preview", {
         "state": "dead_letter", "channel": "sms"
     })
@@ -1144,13 +1174,20 @@ def test_snapshot_log_audit_trail():
         (past, snap3_id)
     )
     conn.commit()
-    c, _ = api("POST", "/batch-reissue/submit", {
+    c, err_resp = api("POST", "/batch-reissue/submit", {
         "snapshot_id": snap3_id,
         "operator": "exp_log",
         "operator_note": "过期日志测试"
     })
     assert c == 400
-    print("    过期快照提交返回 400，符合预期")
+    assert "Snapshot expired" in err_resp["detail"]
+    print(f"    过期快照提交返回 400: {err_resp['detail']}")
+    snap3_after = conn.execute(
+        "SELECT * FROM batch_reissue_snapshots WHERE id = ?", (snap3_id,)
+    ).fetchone()
+    print(f"    DB层快照审计: status={snap3_after['status']} expires_at={snap3_after['expires_at'][:19]} created_at={snap3_after['created_at'][:19]}")
+    assert snap3_after["status"] in ("expired", "active")
+    assert snap3_after["expires_at"] == past
 
     conn.close()
     print("OK: 快照创建/校验/冲突日志完整记录\n")
@@ -1203,6 +1240,224 @@ def test_snapshot_no_longer_matches_filter():
     print("OK: 筛选条件不命中的漂移检测正常\n")
 
 
+def test_snapshot_occupancy_consecutive_submit():
+    print("\n" + "=" * 60)
+    print("TEST 20: [占用] 连续提交 - 第二次预览排除已占用任务")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(3):
+        key = f"occ-con-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"occ{i}@test.com",
+            "channel": "email", "payload": {}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 第一次预览 -> 快照提交 -> 订单1 pending（不 process）：")
+    c, preview1 = api("POST", "/batch-reissue/preview", {"state": "dead_letter", "channel": "email"})
+    snap1_id = preview1["snapshot_id"]
+    print(f"    preview1: eligible={preview1['eligible_count']} snapshot={snap1_id[:8]}")
+    assert preview1["eligible_count"] >= 3
+
+    c, submit1 = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap1_id, "operator": "occ_op1", "operator_note": "第一单"
+    })
+    order1_id = submit1["id"]
+    submit1_eligible = submit1["eligible_count"]
+    submit1_drifted_my = [dt for dt in submit1["invalid_tasks"] if dt["task_id"] in dead_ids]
+    print(f"    order1_id={order1_id[:8]} eligible={submit1_eligible} drifted_total={submit1['drifted_count']} my_drifted={len(submit1_drifted_my)}")
+    assert submit1_eligible >= 3
+    assert len(submit1_drifted_my) == 0, f"我自己创建的任务不应该漂移: {[(dt['task_id'][:8], dt['drift_reason']) for dt in submit1_drifted_my]}"
+    c, ord1 = api("GET", f"/batch-reissue/{order1_id}")
+    assert ord1["status"] == "submitted"
+    my_items_in_ord1 = [i for i in ord1["items"] if i["task_id"] in dead_ids]
+    pending_in_ord1 = [i for i in my_items_in_ord1 if i["status"] == "pending"]
+    print(f"    我创建的任务在 order1 中 pending: {len(pending_in_ord1)}/{len(my_items_in_ord1)}")
+    assert len(pending_in_ord1) >= 3
+
+    print("  [Step 2] 第二次预览，3个任务应被标记为 already_in_batch 并排除：")
+    c, preview2 = api("POST", "/batch-reissue/preview", {"state": "dead_letter", "channel": "email"})
+    print(f"    preview2: eligible={preview2['eligible_count']} excluded={preview2['excluded_count']}")
+    my_items_in_preview2 = [i for i in preview2["items"] if i["task_id"] in dead_ids]
+    occupied_items = [i for i in my_items_in_preview2 if i.get("exclusion_reason") == "already_in_batch"]
+    print(f"    我创建的任务中 already_in_batch: {len(occupied_items)}/{len(my_items_in_preview2)}")
+    assert len(occupied_items) == 3
+    assert all(i["eligible"] == False for i in occupied_items)
+    my_eligible_in_preview2 = [i for i in my_items_in_preview2 if i["eligible"]]
+    assert len(my_eligible_in_preview2) == 0
+
+    print("  [Step 3] 用快照2提交，我自己的 3 个 eligible 为 0，全部 drifted：")
+    snap2_id = preview2["snapshot_id"]
+    c, submit2 = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap2_id, "operator": "occ_op2", "operator_note": "第二单"
+    })
+    order2_id = submit2["id"]
+    my_invalid_tasks = [dt for dt in submit2["invalid_tasks"] if dt["task_id"] in dead_ids]
+    print(f"    order2_id={order2_id[:8]} eligible_total={submit2['eligible_count']} excluded_total={submit2['excluded_count']} drifted_total={submit2['drifted_count']}")
+    print(f"    我创建的任务 invalid: {len(my_invalid_tasks)}")
+    assert len(my_invalid_tasks) == 3
+    drift_reasons = {dt["task_id"]: dt["drift_reason"] for dt in my_invalid_tasks}
+    for tid in dead_ids:
+        assert drift_reasons.get(tid) == "already_in_batch", f"task {tid[:8]} 未检测到 already_in_batch 漂移，实际={drift_reasons.get(tid)}"
+    c, ord2 = api("GET", f"/batch-reissue/{order2_id}")
+    my_items_in_ord2 = [i for i in ord2["items"] if i["task_id"] in dead_ids]
+    my_pending_in_ord2 = [i for i in my_items_in_ord2 if i["status"] == "pending"]
+    my_excluded_in_ord2 = [i for i in my_items_in_ord2 if i.get("exclusion_reason") == "already_in_batch"]
+    print(f"    我创建的任务在 order2: pending={len(my_pending_in_ord2)} excluded_already_in_batch={len(my_excluded_in_ord2)}")
+    assert my_pending_in_ord2 == []
+    assert len(my_excluded_in_ord2) == 3
+
+    print("  [Step 4] 订单2有 snapshot_conflict 日志记录我创建的 3 个任务占用冲突：")
+    c, logs2 = api("GET", f"/batch-reissue/{order2_id}/logs")
+    conflict_logs = [l for l in logs2 if l["action"] == "snapshot_conflict" and l.get("task_id") in dead_ids]
+    print(f"    我创建任务的 snapshot_conflict logs: {len(conflict_logs)}")
+    assert len(conflict_logs) == 3
+    for cl in conflict_logs:
+        assert "reason=already_in_batch" in cl["result"]
+
+    conn.close()
+    print("OK: 连续提交的批次占用检测与拦截正常\n")
+
+
+def test_snapshot_occupancy_no_snapshot_mode():
+    print("\n" + "=" * 60)
+    print("TEST 21: [占用] 无快照模式 - 第二次筛选自动排除已占用任务")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(2):
+        key = f"occ-nosnap-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"nos{i}@test.com",
+            "channel": "sms", "payload": {}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 第一单（无快照）直接筛选提交：")
+    c, submit1 = api("POST", "/batch-reissue/submit", {
+        "state": "dead_letter", "channel": "sms",
+        "operator": "nosnap_op1", "operator_note": "第一单"
+    })
+    order1_id = submit1["id"]
+    print(f"    order1_id={order1_id[:8]} eligible={submit1['eligible_count']}")
+    assert submit1["eligible_count"] >= 2
+    c, ord1 = api("GET", f"/batch-reissue/{order1_id}")
+    pending_in_ord1 = [i for i in ord1["items"] if i["status"] == "pending"]
+    assert len(pending_in_ord1) >= 2
+
+    print("  [Step 2] 第二单（无快照）直接筛选提交，自动排除占用：")
+    c, submit2 = api("POST", "/batch-reissue/submit", {
+        "state": "dead_letter", "channel": "sms",
+        "operator": "nosnap_op2", "operator_note": "第二单"
+    })
+    order2_id = submit2["id"]
+    print(f"    order2_id={order2_id[:8]} eligible={submit2['eligible_count']} excluded={submit2['excluded_count']}")
+    assert submit2["eligible_count"] == 0
+    c, ord2 = api("GET", f"/batch-reissue/{order2_id}")
+    excluded_items = [i for i in ord2["items"] if i.get("exclusion_reason") == "already_in_batch"]
+    print(f"    excluded already_in_batch items: {len(excluded_items)}")
+    assert len(excluded_items) >= 2
+
+    conn.close()
+    print("OK: 无快照模式也正确排除已占用任务\n")
+
+
+def test_snapshot_occupancy_expired_submit_with_audit():
+    print("\n" + "=" * 60)
+    print("TEST 22: [过期] 过期快照提交拦截 + DB审计 + 再创建新快照成功")
+    print("=" * 60)
+
+    ts = int(time.time())
+    conn = direct_conn()
+
+    dead_ids = []
+    for i in range(2):
+        key = f"exp-audit-{ts}-{i}"
+        c, t = api("POST", "/tasks", {
+            "idempotency_key": key, "recipient": f"exp{i}@test.com",
+            "channel": "sms", "payload": {}
+        })
+        tid = t["id"]
+        conn.execute("UPDATE tasks SET state = 'dead_letter', attempt_count = 3, next_retry_at = NULL WHERE id = ?", (tid,))
+        conn.commit()
+        dead_ids.append(tid)
+
+    print("  [Step 1] 预览创建快照并立刻修改 expires_at 为过去：")
+    c, preview = api("POST", "/batch-reissue/preview", {"state": "dead_letter", "channel": "sms"})
+    snap_exp_id = preview["snapshot_id"]
+    expires_before = preview["snapshot_expires_at"]
+    print(f"    snapshot_id={snap_exp_id[:8]} original_expires_at={expires_before[:19]}")
+    past = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    conn.execute(
+        "UPDATE batch_reissue_snapshots SET expires_at = ? WHERE id = ?",
+        (past, snap_exp_id)
+    )
+    conn.commit()
+
+    print("  [Step 2] 提交过期快照 -> 400：")
+    c, err_resp = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap_exp_id, "operator": "exp_audit", "operator_note": "过期拦截测试"
+    })
+    print(f"    status={c} detail={err_resp.get('detail', '')[:80]}")
+    assert c == 400
+    assert "Snapshot expired" in err_resp["detail"]
+    assert snap_exp_id in err_resp["detail"]
+
+    print("  [Step 3] DB层审计快照信息完整：")
+    snap_row = conn.execute(
+        "SELECT id, status, created_at, expires_at, eligible_count, excluded_count FROM batch_reissue_snapshots WHERE id = ?",
+        (snap_exp_id,)
+    ).fetchone()
+    print(f"    id={snap_row['id'][:8]} status={snap_row['status']}")
+    print(f"    created_at={snap_row['created_at'][:19]} expires_at={snap_row['expires_at'][:19]}")
+    print(f"    eligible_count={snap_row['eligible_count']} excluded_count={snap_row['excluded_count']}")
+    assert snap_row["id"] == snap_exp_id
+    assert snap_row["expires_at"] == past
+    assert snap_row["eligible_count"] >= 2
+
+    print("  [Step 4] 再次预览创建新快照，用新快照提交成功：")
+    c, preview2 = api("POST", "/batch-reissue/preview", {"state": "dead_letter", "channel": "sms"})
+    snap2_id = preview2["snapshot_id"]
+    print(f"    新 snapshot_id={snap2_id[:8]} eligible={preview2['eligible_count']}")
+    assert snap2_id != snap_exp_id
+    my_preview2_eligible = [i for i in preview2["items"] if i["task_id"] in dead_ids and i["eligible"]]
+    assert len(my_preview2_eligible) == 2
+    c, submit_ok = api("POST", "/batch-reissue/submit", {
+        "snapshot_id": snap2_id, "operator": "exp_ok", "operator_note": "新快照提交成功"
+    })
+    my_ok_invalid = [dt for dt in submit_ok["invalid_tasks"] if dt["task_id"] in dead_ids]
+    print(f"    submit status={c} order_id={submit_ok['id'][:8]} eligible_total={submit_ok['eligible_count']} my_drifted={len(my_ok_invalid)}")
+    assert c == 200
+    assert submit_ok["eligible_count"] >= 2
+    assert len(my_ok_invalid) == 0
+    c, ord_ok = api("GET", f"/batch-reissue/{submit_ok['id']}")
+    my_items_ok = [i for i in ord_ok["items"] if i["task_id"] in dead_ids]
+    my_pending_ok = [i for i in my_items_ok if i["status"] == "pending"]
+    assert len(my_pending_ok) == 2
+    c, logs_ok = api("GET", f"/batch-reissue/{submit_ok['id']}/logs")
+    actions_ok = {l["action"] for l in logs_ok}
+    print(f"    新订单 actions: {sorted(actions_ok)}")
+    assert "snapshot_created" in actions_ok
+    assert "snapshot_validated" in actions_ok
+    assert "batch_submitted" in actions_ok
+
+    conn.close()
+    print("OK: 过期拦截、DB审计、重获新快照流程全部正常\n")
+
+
 if __name__ == "__main__":
     test_mode = sys.argv[1] if len(sys.argv) > 1 else "all"
 
@@ -1228,6 +1483,9 @@ if __name__ == "__main__":
             test_snapshot_export_import_keep_snapshot,
             test_snapshot_log_audit_trail,
             test_snapshot_no_longer_matches_filter,
+            test_snapshot_occupancy_consecutive_submit,
+            test_snapshot_occupancy_no_snapshot_mode,
+            test_snapshot_occupancy_expired_submit_with_audit,
         ]
     elif test_mode == "preview":
         tests = [
@@ -1258,6 +1516,9 @@ if __name__ == "__main__":
             test_snapshot_export_import_keep_snapshot,
             test_snapshot_log_audit_trail,
             test_snapshot_no_longer_matches_filter,
+            test_snapshot_occupancy_consecutive_submit,
+            test_snapshot_occupancy_no_snapshot_mode,
+            test_snapshot_occupancy_expired_submit_with_audit,
         ]
 
     passed = 0

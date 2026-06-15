@@ -393,6 +393,38 @@ class Database:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def find_active_batch_occupancy(self, task_id: str, exclude_order_id: Optional[str] = None) -> Optional[dict]:
+        conn = self._get_conn()
+        from models import BatchOrderStatus, BatchItemStatus
+        active_order_statuses = (
+            BatchOrderStatus.SUBMITTED.value,
+            BatchOrderStatus.PROCESSING.value,
+            BatchOrderStatus.IMPORTED.value,
+        )
+        pending_item_statuses = (
+            BatchItemStatus.PENDING.value,
+            BatchItemStatus.ELIGIBLE.value,
+        )
+        if exclude_order_id:
+            row = conn.execute(
+                "SELECT bi.*, bro.status AS order_status FROM batch_reissue_items bi "
+                "JOIN batch_reissue_orders bro ON bi.order_id = bro.id "
+                "WHERE bi.task_id = ? AND bi.order_id != ? "
+                "AND bro.status IN (?, ?, ?) AND bi.status IN (?, ?) "
+                "LIMIT 1",
+                (task_id, exclude_order_id) + active_order_statuses + pending_item_statuses,
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT bi.*, bro.status AS order_status FROM batch_reissue_items bi "
+                "JOIN batch_reissue_orders bro ON bi.order_id = bro.id "
+                "WHERE bi.task_id = ? "
+                "AND bro.status IN (?, ?, ?) AND bi.status IN (?, ?) "
+                "LIMIT 1",
+                (task_id,) + active_order_statuses + pending_item_statuses,
+            ).fetchone()
+        return dict(row) if row else None
+
     def update_batch_item_status(
         self,
         item_id: int,

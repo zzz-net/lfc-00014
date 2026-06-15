@@ -255,7 +255,7 @@ class NotificationService:
             items=items,
         )
 
-    def _check_reissue_eligibility(self, task: dict) -> tuple[bool, Optional[ExclusionReason]]:
+    def _check_reissue_eligibility(self, task: dict, exclude_order_id: Optional[str] = None) -> tuple[bool, Optional[ExclusionReason]]:
         if task["state"] == TaskState.DELIVERED.value:
             return False, ExclusionReason.ALREADY_DELIVERED
         if task["state"] == TaskState.RETRYING.value:
@@ -263,6 +263,9 @@ class NotificationService:
         active_task = self._db.find_active_task_by_idempotency_key(task["idempotency_key"])
         if active_task and active_task["id"] != task["id"]:
             return False, ExclusionReason.IDEMPOTENCY_KEY_CONFLICT
+        occupancy = self._db.find_active_batch_occupancy(task["id"], exclude_order_id=exclude_order_id)
+        if occupancy:
+            return False, ExclusionReason.ALREADY_IN_BATCH
         return True, None
 
     def _task_matches_filter(
@@ -310,6 +313,33 @@ class NotificationService:
 
             if snapshot["status"] == SnapshotStatus.EXPIRED.value:
                 expired_snapshot = True
+                candidate_ids = snapshot["candidate_task_ids"]
+                total_count = len(candidate_ids)
+                order = self._db.create_batch_order(
+                    operator=operator,
+                    operator_note=operator_note,
+                    status=BatchOrderStatus.SUBMITTED.value,
+                    total_count=total_count,
+                    eligible_count=0,
+                    excluded_count=total_count,
+                )
+                order_id = order["id"]
+                self._db.insert_batch_log(
+                    order_id=order_id,
+                    task_id=None,
+                    action="snapshot_created",
+                    result=f"snapshot_id={snapshot_id},candidate_count={total_count},eligible={snapshot['eligible_count']},excluded={snapshot['excluded_count']},created_at={snapshot['created_at']},expires_at={snapshot['expires_at']}",
+                    operator=operator,
+                    operator_note=operator_note,
+                )
+                self._db.insert_batch_log(
+                    order_id=order_id,
+                    task_id=None,
+                    action="snapshot_expired",
+                    result=f"snapshot_id={snapshot_id},expires_at={snapshot['expires_at']},checked_at={datetime.now(timezone.utc).isoformat()}",
+                    operator=operator,
+                    operator_note=operator_note,
+                )
                 raise ValueError(f"Snapshot expired: {snapshot_id}")
 
             candidate_ids = snapshot["candidate_task_ids"]
@@ -386,6 +416,14 @@ class NotificationService:
                 consumed_by_order_id=order_id,
             )
 
+            self._db.insert_batch_log(
+                order_id=order_id,
+                task_id=None,
+                action="snapshot_created",
+                result=f"snapshot_id={snapshot_id},candidate_count={total_count},eligible={snapshot['eligible_count']},excluded={snapshot['excluded_count']},created_at={snapshot['created_at']},expires_at={snapshot['expires_at']}",
+                operator=operator,
+                operator_note=operator_note,
+            )
             self._db.insert_batch_log(
                 order_id=order_id,
                 task_id=None,
@@ -511,7 +549,7 @@ class NotificationService:
                 )
                 continue
 
-            eligible, reason = self._check_reissue_eligibility(task)
+            eligible, reason = self._check_reissue_eligibility(task, exclude_order_id=order_id)
             if not eligible:
                 self._db.update_batch_item_status(
                     item["id"],
@@ -684,9 +722,11 @@ class NotificationService:
         imported_items = imported_order.get("items", [])
         imported_snapshot = data.get("snapshot")
         imported_snapshot_id = data.get("snapshot_id")
+        original_order_id = imported_order.get("id")
 
         eligible_items = []
         excluded_items = []
+        _pending_statuses = {BatchItemStatus.PENDING.value, BatchItemStatus.ELIGIBLE.value}
         for item_data in imported_items:
             if item_data.get("status") == BatchItemStatus.EXCLUDED.value:
                 excluded_items.append(item_data)
@@ -695,7 +735,8 @@ class NotificationService:
                 continue
             if item_data.get("status") == BatchItemStatus.SKIPPED.value:
                 continue
-            eligible_items.append(item_data)
+            if item_data.get("status") in _pending_statuses:
+                eligible_items.append(item_data)
 
         eligible_count = len(eligible_items)
         excluded_count = len(excluded_items)
@@ -754,7 +795,7 @@ class NotificationService:
                 eligible_count -= 1
                 continue
 
-            eligible, reason = self._check_reissue_eligibility(task)
+            eligible, reason = self._check_reissue_eligibility(task, exclude_order_id=original_order_id)
             if eligible:
                 self._db.insert_batch_item(
                     order_id=new_order_id,
@@ -799,6 +840,27 @@ class NotificationService:
             operator=operator,
             operator_note=operator_note,
         )
+
+        actual_total = eligible_count + excluded_count
+        if actual_total != total_count or eligible_count != order["eligible_count"]:
+            self._db._get_conn().execute(
+                "UPDATE batch_reissue_orders SET total_count = ?, eligible_count = ?, excluded_count = ?, updated_at = ? WHERE id = ?",
+                (
+                    actual_total,
+                    eligible_count,
+                    excluded_count,
+                    datetime.now(timezone.utc).isoformat(),
+                    new_order_id,
+                ),
+            )
+            self._db._get_conn().commit()
+
+        if original_order_id:
+            original_order = self._db.get_batch_order(original_order_id)
+            if original_order and original_order["status"] == BatchOrderStatus.SUBMITTED.value:
+                self._db.update_batch_order_status(
+                    original_order_id, BatchOrderStatus.COMPLETED.value
+                )
 
         return self._build_order_response(new_order_id)
 
